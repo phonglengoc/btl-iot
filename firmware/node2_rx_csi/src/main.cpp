@@ -2,9 +2,12 @@
  * @file main.cpp (Node 2 - YoloUNO #2: Wi-Fi CSI Receiver, USB Serial Bridge &
  * Hardware Visual Alerts v1.2)
  * @brief Physical OhStem YoloUNO ESP32-S3 wiring:
- *   - I2C1  (GPIO11 SDA / GPIO12 SCL): OhStem LCD 16x2 I2C (addr 0x21, Lab 3 LiquidCrystal_I2C)
- *   - D6-D5 (GPIO9 D6  / GPIO8 D5)   : Traffic Light LED Module (Red/Yellow/Green)
- *   - D4-D3 (GPIO7 D4  / GPIO6 D3)   : SOS / Mute Push Button (Hold 3s = SOS, Tap = Mute/Refresh LCD)
+ *   - I2C1  (GPIO11 SDA / GPIO12 SCL): OhStem LCD 16x2 I2C (addr 0x21, Lab 3
+ * LiquidCrystal_I2C)
+ *   - D6-D5 (GPIO9 D6  / GPIO8 D5)   : Traffic Light LED Module
+ * (Red/Yellow/Green)
+ *   - D4-D3 (GPIO7 D4  / GPIO6 D3)   : SOS / Mute Push Button (Hold 3s = SOS,
+ * Tap = Mute/Refresh LCD)
  *   - GPIO45 / GPIO48                : Onboard RGB LED + LED_BUILTIN mirror
  */
 
@@ -393,6 +396,7 @@ static void pollSosButton() {
   } else if (pressed && g_btnWasPressed) {
     if ((now - g_btnPressStart) >= NODE2_SOS_HOLD_MS && !g_sosTriggered) {
       g_sosTriggered = true;
+      g_forceSosEmit = true;
       setAlarmHardware(true);
     }
   } else if (!pressed && g_btnWasPressed) {
@@ -401,7 +405,8 @@ static void pollSosButton() {
       if (g_alarmActive || g_sosTriggered) {
         setAlarmHardware(false); // Short tap -> silence/clear alert locally
       } else {
-        // Short tap while already safe -> re-sync LCD cleanly (fixes any cable wiggle!)
+        // Short tap while already safe -> re-sync LCD cleanly (fixes any cable
+        // wiggle!)
         lcdInitAuto();
         updateVisualOutputs(true);
       }
@@ -528,11 +533,11 @@ void setup() {
   setAlarmHardware(false);
 
   printMacForConfig("NODE2-RX");
-  Serial.printf(
-      "[NODE2] Ready! Ch=%d | LCD=0x%02X(%s,errs=%lu) | TL=D5(G%d)/D6(G%d) | BTN=D3(G%d)/D4(G%d)\n",
-      CSI_WIFI_CHANNEL, (unsigned)g_lcdAddr, lcdOk ? "OK" : "NONE",
-      (unsigned long)g_lcd.getErrorCount(), NODE2_TL_PIN_D5, NODE2_TL_PIN_D6,
-      NODE2_BTN_PIN_D3, NODE2_BTN_PIN_D4);
+  Serial.printf("[NODE2] Ready! Ch=%d | LCD=0x%02X(%s,errs=%lu) | "
+                "TL=D5(G%d)/D6(G%d) | BTN=D3(G%d)/D4(G%d)\n",
+                CSI_WIFI_CHANNEL, (unsigned)g_lcdAddr, lcdOk ? "OK" : "NONE",
+                (unsigned long)g_lcd.getErrorCount(), NODE2_TL_PIN_D5,
+                NODE2_TL_PIN_D6, NODE2_BTN_PIN_D3, NODE2_BTN_PIN_D4);
 }
 
 // ============================================================================
@@ -546,15 +551,16 @@ void loop() {
   const uint32_t now = millis();
   if ((now - g_lastRxMs) > 5000u && (now - g_lastDiagMs) > 5000u) {
     g_lastDiagMs = now;
-    Serial.printf(
-        "[NODE2] Waiting for Node 1 ESP-NOW packets on Ch %d (rx=%lu, csi_any=%lu)...\n",
-        CSI_WIFI_CHANNEL, (unsigned long)g_rxPackets,
-        (unsigned long)g_csiCbAny);
+    Serial.printf("[NODE2] Waiting for Node 1 ESP-NOW packets on Ch %d "
+                  "(rx=%lu, csi_any=%lu)...\n",
+                  CSI_WIFI_CHANNEL, (unsigned long)g_rxPackets,
+                  (unsigned long)g_csiCbAny);
   } else if (g_rxPackets > 0u && g_csiFrames == 0u &&
              (now - g_lastDiagMs) > 3000u) {
     g_lastDiagMs = now;
     Serial.printf(
-        "[NODE2-DIAG] ESP-NOW rx=%lu (locked %02X:%02X:%02X:%02X:%02X:%02X) | csi_any=%lu | last_len=%d\n",
+        "[NODE2-DIAG] ESP-NOW rx=%lu (locked %02X:%02X:%02X:%02X:%02X:%02X) | "
+        "csi_any=%lu | last_len=%d\n",
         (unsigned long)g_rxPackets, g_targetNode1Mac[0], g_targetNode1Mac[1],
         g_targetNode1Mac[2], g_targetNode1Mac[3], g_targetNode1Mac[4],
         g_targetNode1Mac[5], (unsigned long)g_csiCbAny, (int)g_csiLastLen);
@@ -562,6 +568,7 @@ void loop() {
 
   csi_frame_t frame;
   if (xQueueReceive(g_csiQueue, &frame, pdMS_TO_TICKS(10)) == pdTRUE) {
+    g_forceSosEmit = false;
     float amps52[CSI_ACTIVE_SUBCARRIERS];
     csi_iq_to_amplitudes_52(frame.iq_raw, amps52);
 
@@ -582,5 +589,18 @@ void loop() {
       Serial.printf(k + 1 < CSI_ACTIVE_SUBCARRIERS ? "%.1f," : "%.1f]}\n",
                     (double)amps52[k]);
     }
+  } else if (!node1Online && (g_forceSosEmit || (now - g_lastHbMs) >= 1000u)) {
+    // Node 1 is offline/unplugged -> keep sending 1 Hz JSON heartbeat (and
+    // instant SOS!) so PC Gateway & CoreIOT still show link status and receive
+    // manual SOS alerts.
+    g_lastHbMs = now;
+    g_forceSosEmit = false;
+    Serial.printf(
+        "{\"ts_ms\":%lu,\"heartbeat\":true,\"node1_online\":false,"
+        "\"temp_c\":%.2f,\"humi_rh\":%.2f,\"alarm_active\":%s,\"sos\":%s,"
+        "\"rx_packets\":%lu,\"pkt_loss_pct\":100.00}\n",
+        (unsigned long)now, (double)g_tempC, (double)g_humiRh,
+        g_alarmActive ? "true" : "false", g_sosTriggered ? "true" : "false",
+        (unsigned long)g_rxPackets);
   }
 }

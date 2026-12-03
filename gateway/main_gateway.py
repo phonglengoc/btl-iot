@@ -23,6 +23,7 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import serial
@@ -36,6 +37,27 @@ from csi_signal_features import CLASS_NAMES, NUM_SUBCARRIERS, WINDOW_SAMPLES  # 
 from coreiot_sync import CoreIOTGatewaySync, TelegramAlertClient, evaluate_coreiot_rulechain_logic  # noqa: E402
 from gateway_ai import GatewayFallAI  # noqa: E402
 from virtual_node_simulator import VirtualYoloUnoCluster  # noqa: E402
+
+
+def _parse_bool(raw: Any, default: bool = False) -> bool:
+    """Safely parse boolean payloads from CoreIOT Switch RPC / Shared Attributes."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("true", "1", "on", "yes"):
+            return True
+        if s in ("false", "0", "off", "no", ""):
+            return False
+        return default
+    if isinstance(raw, dict):
+        for key in ("active", "value", "enabled", "state", "alarm", "params"):
+            if key in raw:
+                return _parse_bool(raw[key], default=default)
+        return default
+    return default
 
 
 def load_gateway_config(config_path: Path | str | None = None) -> dict:
@@ -131,27 +153,71 @@ class LocalIoTGatewayService:
             except Exception:
                 continue
 
-    def handle_downlink_rpc(self, device: str, method: str, params: dict) -> dict:
-        """Forward RPC commands (`setAlarm`, `setFallThreshold`) from CoreIOT / UI to Node 2 (`T08`)."""
+    def handle_downlink_rpc(
+        self,
+        device: str,
+        method: str,
+        params: Any = None,
+        publish_sync: bool = True,
+    ) -> Any:
+        """
+        Handle downlink RPC & Shared Attribute commands from CoreIOT / Streamlit UI (`T08`).
+
+        Supports CoreIOT Switch Control / Single Switch / Power Button methods:
+          - Get state: `getAlarm`, `getValue`, `getState`, `getAlarmState` -> returns bool
+          - Set state: `setAlarm`, `alarm`, `setValue`, `setState` -> sends `RPC:ALARM:1/0`
+          - Threshold: `setFallThreshold`, `fall_threshold`
+          - Shared attributes: `alarm_active`, `fall_threshold`
+        """
+        if method in ("getAlarm", "getValue", "getState", "getAlarmState"):
+            return bool(self._alarm_active)
+
         val = params.get("value", params) if isinstance(params, dict) else params
         cmd_line = ""
-        if method in ("setAlarm", "alarm"):
-            on = bool(val if not isinstance(val, dict) else val.get("active", False))
+        alarm_changed = False
+
+        if method in ("setAlarm", "alarm", "setValue", "setState"):
+            on = _parse_bool(params, default=False)
+            self._alarm_active = on
+            self._last_rpc_alarm_ts = time.time()
+            alarm_changed = True
             cmd_line = f"RPC:ALARM:{1 if on else 0}"
             if not on:
                 self._fall_hold_until = 0.0
         elif method in ("setFallThreshold", "fall_threshold"):
             th = float(val if not isinstance(val, dict) else val.get("threshold", 0.80))
             self.fall_threshold = float(np.clip(th, 0.50, 0.95))
+            if publish_sync:
+                self.coreiot.publish_gateway_attributes({"fall_threshold": self.fall_threshold})
         elif method == "sharedAttributesUpdate" and isinstance(params, dict):
             if "fall_threshold" in params:
                 self.fall_threshold = float(np.clip(float(params["fall_threshold"]), 0.50, 0.95))
+            if "alarm_active" in params:
+                on = _parse_bool(params["alarm_active"], default=False)
+                self._alarm_active = on
+                self._last_rpc_alarm_ts = time.time()
+                alarm_changed = True
+                cmd_line = f"RPC:ALARM:{1 if on else 0}"
 
         if cmd_line:
             self._downlink_queue.append(cmd_line + "\n")
             if self._virtual_sim is not None:
                 self._virtual_sim.apply_rpc_line(cmd_line)
-        return {"ok": True, "device": device, "executed_rpc": cmd_line}
+            if alarm_changed:
+                self.coreiot.publish_gateway_attributes({"alarm_active": self._alarm_active})
+                if publish_sync:
+                    self.coreiot.publish_device_telemetry(
+                        self.coreiot.node2_name,
+                        {"alarm_active": self._alarm_active},
+                    )
+        return {
+            "ok": True,
+            "success": True,
+            "alarm_active": self._alarm_active,
+            "value": self._alarm_active,
+            "device": device,
+            "executed_rpc": cmd_line,
+        }
 
     def _record_alert_event(self, alarm_type: str, ai_res: dict, rule_res: dict, node_pkt: dict) -> dict | None:
         """Append incident entry to `event_log.jsonl` for Streamlit history assistant (`N01`)."""
@@ -259,10 +325,96 @@ class LocalIoTGatewayService:
 
     def process_incoming_packet(self, pkt: dict, force_publish: bool = False) -> dict | None:
         """
-        Process a JSON packet from Node 2 (either 1 frame `[52]` from USB Serial
-        or a 40-frame window `[[52]...]` from Simulator), run scikit-learn AI (`T09`),
-        evaluate alerts (`T12`, `T13`), sync CoreIOT (`T15`), and write `live_state.json`.
+        Process a JSON packet from Node 2:
+          - Heartbeat packet (`heartbeat: True`, when Node 1 is unplugged): keeps CoreIOT link status
+            and manual SOS emergency alerts active even without CSI frames.
+          - CSI packet (either 1 frame `[52]` from USB Serial or 40-frame window `[[52]...]` from Simulator):
+            runs scikit-learn AI (`T09`), evaluates alerts (`T12`, `T13`), syncs CoreIOT (`T15`),
+            and writes `live_state.json`.
         """
+        temp_c = float(pkt.get("temp_c", 27.5))
+        humi_rh = float(pkt.get("humi_rh", 65.0))
+        node1_online = bool(pkt.get("node1_online", True))
+        now = time.time()
+
+        if "alarm_active" in pkt and (now - self._last_rpc_alarm_ts) > 1.2:
+            hw_alarm = bool(pkt.get("alarm_active", False))
+            if hw_alarm != self._alarm_active:
+                self._alarm_active = hw_alarm
+                self.coreiot.publish_gateway_attributes({"alarm_active": self._alarm_active})
+
+        # Heartbeat mode when Node 1 is unplugged (no `amps_52`, but Node 2 & SOS remain live!)
+        if pkt.get("heartbeat") is True and "amps_52" not in pkt:
+            self._csi_ring.clear()
+            self._frame_counter = 0
+
+            ai_res = {
+                "state": "OFFLINE_NO_NODE1",
+                "confidence": 0.0,
+                "probs": [0.0, 0.0, 0.0, 0.0],
+                "signal_std": 0.0,
+                "signal_range": 0.0,
+                "activity_curve": [0.0] * WINDOW_SAMPLES,
+                "infer_ms": 0.0,
+                "model_name": self.ai_engine.model_name,
+            }
+            node1_telemetry = {
+                "node1_online": False,
+                "room_temp_c": temp_c,
+                "room_humi_rh": humi_rh,
+                "espnow_channel": 6,
+                "pkt_loss_pct": 100.0,
+            }
+            node2_telemetry = {
+                "node1_online": False,
+                "node2_online": True,
+                "csi_state": "OFFLINE_NO_NODE1",
+                "ai_conf": 0.0,
+                "signal_std": 0.0,
+                "signal_range": 0.0,
+                "room_temp_c": temp_c,
+                "room_humi_rh": humi_rh,
+                "fall_threshold": self.fall_threshold,
+                "sos_triggered": bool(pkt.get("sos", False)),
+                "alarm_active": self._alarm_active,
+                "ai_infer_ms": 0.0,
+            }
+
+            rule_res = evaluate_coreiot_rulechain_logic(node2_telemetry)
+            if rule_res["triggered"]:
+                self._record_alert_event(rule_res["alarm_type"], ai_res, rule_res, pkt)
+                self.telegram.send_alert(rule_res["alarm_type"], rule_res["telegram_text"])
+                if not self._alarm_active:
+                    self.handle_downlink_rpc(
+                        self.coreiot.node2_name,
+                        "setAlarm",
+                        {"active": True},
+                        publish_sync=False,
+                    )
+                node2_telemetry["alarm_active"] = self._alarm_active
+
+            if force_publish or rule_res["triggered"] or (now - self._last_pub_ts) >= self.telemetry_interval:
+                self._last_pub_ts = now
+                self.coreiot.publish_gateway_telemetry(node1_telemetry, node2_telemetry)
+
+            live_obj = {
+                "updated_ts": round(now, 3),
+                "source_mode": self.source_mode,
+                "scenario": "NODE1_OFFLINE_HEARTBEAT",
+                "node1_online": False,
+                "node2_online": True,
+                "node1": node1_telemetry,
+                "node2": node2_telemetry,
+                "ai": ai_res,
+                "rulechain": rule_res,
+                "alarm_active": self._alarm_active,
+                "coreiot_published": self.coreiot.published_count,
+                "coreiot_mode": "OFFLINE_MOCK_SYNC" if self.coreiot.is_mock_mode else "LIVE_CLOUD",
+                "history": list(self._history_ring),
+            }
+            self._write_live_state_atomic(live_obj)
+            return live_obj
+
         amps_raw = np.asarray(pkt.get("amps_52", []), dtype=np.float32)
         is_streaming_frame = False
         if amps_raw.ndim == 2 and amps_raw.shape == (WINDOW_SAMPLES, NUM_SUBCARRIERS):
@@ -278,15 +430,13 @@ class LocalIoTGatewayService:
         else:
             return None
 
-        temp_c = float(pkt.get("temp_c", 27.5))
-        humi_rh = float(pkt.get("humi_rh", 65.0))
-
         # Run single lightweight scikit-learn Random Forest model (`T09`)
         ai_res = self.ai_engine.predict_window(amps_40x52)
         if is_streaming_frame:
             ai_res = self._stabilize_stream_prediction(ai_res, time.time())
 
         node1_telemetry = {
+            "node1_online": node1_online,
             "room_temp_c": temp_c,
             "room_humi_rh": humi_rh,
             "espnow_channel": 6,
@@ -294,6 +444,8 @@ class LocalIoTGatewayService:
         }
 
         node2_telemetry = {
+            "node1_online": node1_online,
+            "node2_online": True,
             "csi_state": ai_res["state"],
             "ai_conf": ai_res["confidence"],
             "signal_std": ai_res["signal_std"],
@@ -302,6 +454,7 @@ class LocalIoTGatewayService:
             "room_humi_rh": humi_rh,
             "fall_threshold": self.fall_threshold,
             "sos_triggered": bool(pkt.get("sos", False)),
+            "alarm_active": self._alarm_active,
             "ai_infer_ms": ai_res["infer_ms"],
         }
 
@@ -313,9 +466,15 @@ class LocalIoTGatewayService:
         if rule_res["triggered"]:
             self._record_alert_event(rule_res["alarm_type"], ai_res, rule_res, pkt)
             self.telegram.send_alert(rule_res["alarm_type"], rule_res["telegram_text"])
-            self.handle_downlink_rpc(self.coreiot.node2_name, "setAlarm", {"active": True})
+            if not self._alarm_active:
+                self.handle_downlink_rpc(
+                    self.coreiot.node2_name,
+                    "setAlarm",
+                    {"active": True},
+                    publish_sync=False,
+                )
+            node2_telemetry["alarm_active"] = self._alarm_active
 
-        now = time.time()
         if force_publish or rule_res["triggered"] or (now - self._last_pub_ts) >= self.telemetry_interval:
             self._last_pub_ts = now
             self.coreiot.publish_gateway_telemetry(node1_telemetry, node2_telemetry)
@@ -335,11 +494,13 @@ class LocalIoTGatewayService:
             "updated_ts": round(now, 3),
             "source_mode": self.source_mode,
             "scenario": pkt.get("scenario_ground_truth", "LIVE_SERIAL"),
+            "node1_online": node1_online,
+            "node2_online": True,
             "node1": node1_telemetry,
             "node2": node2_telemetry,
             "ai": ai_res,
             "rulechain": rule_res,
-            "alarm_active": bool(pkt.get("alarm_active", False)) or rule_res["triggered"],
+            "alarm_active": self._alarm_active,
             "coreiot_published": self.coreiot.published_count,
             "coreiot_mode": "OFFLINE_MOCK_SYNC" if self.coreiot.is_mock_mode else "LIVE_CLOUD",
             "history": list(self._history_ring),
@@ -369,6 +530,7 @@ class LocalIoTGatewayService:
             {
                 "fall_threshold": self.fall_threshold,
                 "ai_model": self.ai_engine.model_name,
+                "alarm_active": self._alarm_active,
             }
         )
 
