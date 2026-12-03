@@ -214,9 +214,19 @@ n2 = live_state.get("node2", {})
 ai = live_state.get("ai", {})
 rule = live_state.get("rulechain", {})
 
-# Safety / Emergency Status Banner
+# Safety / Emergency / Hardware Connectivity Banner
 if rule.get("triggered"):
     st.error(f"🚨 **{rule.get('alarm_type')}** — {rule.get('telegram_text')}")
+elif live_state.get("node2_online") is False:
+    st.warning(
+        f"🔌 **Node 2 USB Serial Disconnected** (`{live_state.get('serial_error', 'COM port unavailable')}`) — "
+        "Gateway is automatically retrying every 2 seconds. Plug YoloUNO #2 back in to resume."
+    )
+elif live_state.get("node1_online") is False:
+    st.warning(
+        "📡 **Node 1 Offline (No ESP-NOW 20 Hz packets)** — CSI fall detection is paused, "
+        "but Node 2 manual SOS button & remote Buzzer RPC remain online and synced to CoreIOT."
+    )
 elif n2.get("csi_state") == "WALKING":
     st.info("🚶 Normal walking movement detected inside the room.")
 else:

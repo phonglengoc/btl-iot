@@ -55,7 +55,8 @@ static bool g_alarmActive = false;
 static bool g_sosTriggered = false;
 static bool g_btnWasLow = false;
 static uint32_t g_btnPressStart = 0;
-static uint32_t g_lastDiagMs = 0;
+static uint32_t g_lastHbMs = 0;
+static bool g_forceSosEmit = false;
 
 static bool isAllFF(const uint8_t mac[6]) {
   for (int i = 0; i < 6; ++i) {
@@ -180,6 +181,7 @@ static void pollSosButton() {
   } else if (isLow && g_btnWasLow) {
     if ((now - g_btnPressStart) >= NODE2_SOS_HOLD_MS && !g_sosTriggered) {
       g_sosTriggered = true;
+      g_forceSosEmit = true;
       setAlarmHardware(true);
     }
   } else if (!isLow && g_btnWasLow) {
@@ -269,22 +271,18 @@ void setup() {
 }
 
 // ============================================================================
-// 7. Main Loop: Poll SOS Button + Poll Serial RPC + Stream 52 CSI Amplitudes
+// 7. Main Loop: Poll SOS Button + Poll Serial RPC + Stream CSI or Heartbeat
 // ============================================================================
 void loop() {
   pollSosButton();
   pollSerialCommands();
 
   const uint32_t now = millis();
-  if ((now - g_lastRxMs) > 5000u && (now - g_lastDiagMs) > 5000u) {
-    g_lastDiagMs = now;
-    Serial.printf(
-        "[NODE2] Waiting for Node 1 ESP-NOW packets on Ch %d (rx=%lu)...\n",
-        CSI_WIFI_CHANNEL, (unsigned long)g_rxPackets);
-  }
+  const bool node1Online = (g_lastRxMs > 0u) && ((now - g_lastRxMs) <= 3000u);
 
   csi_frame_t frame;
   if (xQueueReceive(g_csiQueue, &frame, pdMS_TO_TICKS(10)) == pdTRUE) {
+    g_forceSosEmit = false;
     float amps52[CSI_ACTIVE_SUBCARRIERS];
     csi_iq_to_amplitudes_52(frame.iq_raw, amps52);
 
@@ -294,18 +292,31 @@ void loop() {
             ? (100.0f * (float)g_missedPackets / (float)totalExpected)
             : 0.0f;
 
-    // Emit one compact JSONL line over 115200 bps Serial (~360 bytes @ 20 Hz =
-    // ~7.2 KB/s)
-    Serial.printf("{\"ts_ms\":%lu,\"temp_c\":%.2f,\"humi_rh\":%.2f,"
-                  "\"alarm_active\":%s,\"sos\":%s,\"rssi\":%d,"
-                  "\"rx_packets\":%lu,\"pkt_loss_pct\":%.2f,\"amps_52\":[",
-                  (unsigned long)millis(), (double)g_tempC, (double)g_humiRh,
-                  g_alarmActive ? "true" : "false",
-                  g_sosTriggered ? "true" : "false", (int)frame.rssi,
-                  (unsigned long)g_rxPackets, (double)lossPct);
+    // Emit one compact JSONL line over 115200 bps Serial (~380 bytes @ 20 Hz =
+    // ~7.6 KB/s)
+    Serial.printf(
+        "{\"ts_ms\":%lu,\"node1_online\":true,\"temp_c\":%.2f,\"humi_rh\":%.2f,"
+        "\"alarm_active\":%s,\"sos\":%s,\"rssi\":%d,"
+        "\"rx_packets\":%lu,\"pkt_loss_pct\":%.2f,\"amps_52\":[",
+        (unsigned long)now, (double)g_tempC, (double)g_humiRh,
+        g_alarmActive ? "true" : "false", g_sosTriggered ? "true" : "false",
+        (int)frame.rssi, (unsigned long)g_rxPackets, (double)lossPct);
     for (size_t k = 0; k < CSI_ACTIVE_SUBCARRIERS; ++k) {
       Serial.printf(k + 1 < CSI_ACTIVE_SUBCARRIERS ? "%.1f," : "%.1f]}\n",
                     (double)amps52[k]);
     }
+  } else if (!node1Online && (g_forceSosEmit || (now - g_lastHbMs) >= 1000u)) {
+    // Node 1 is offline/unplugged -> keep sending 1 Hz JSON heartbeat (and
+    // instant SOS!) so PC Gateway & CoreIOT still show link status and receive
+    // manual SOS alerts.
+    g_lastHbMs = now;
+    g_forceSosEmit = false;
+    Serial.printf(
+        "{\"ts_ms\":%lu,\"heartbeat\":true,\"node1_online\":false,"
+        "\"temp_c\":%.2f,\"humi_rh\":%.2f,\"alarm_active\":%s,\"sos\":%s,"
+        "\"rx_packets\":%lu,\"pkt_loss_pct\":100.00}\n",
+        (unsigned long)now, (double)g_tempC, (double)g_humiRh,
+        g_alarmActive ? "true" : "false", g_sosTriggered ? "true" : "false",
+        (unsigned long)g_rxPackets);
   }
 }
